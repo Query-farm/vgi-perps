@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0 (2026-12-04)
+
+- Kalshi funding nowcast for gold (KXGOLDPERP): the plain (uniform) mean of the per-second premium with
+  Kalshi's scheduled pauses left out (17:00-17:02 ET Mon-Fri, 03:00-05:00 ET Sat); `method` =
+  `kalshi_uniform_twap_paused_v1`. Natural gas (KXHHGASFUTURE) uses the same rule over NYMEX open seconds.
+  Crypto keeps the linear time weights (`kalshi_linear_twap_v1`). Premium fetches run concurrently.
+- `raw_kalshi_premium_index` accepts windows up to 7 days (+1 h slack), fetched as concurrent hourly calls.
+- HTTP: a 429 is retried up to 7 times with jittered backoff (~24 s; honours Retry-After when sent), and
+  Kalshi requests are throttled to 12/s per process. 5xx keep 4 attempts.
+- Bitnomial order book from the public WebSocket snapshot (`bitnomial_book.py`, fixed subscribe only,
+  no credentials; new `aiohttp` dependency).
+- Column / LATERAL arguments: `order_book`, `depth_metrics` and `kalshi_funding_nowcast` are now
+  row transforms (`RowScan`), so their positional arguments may be columns of another table
+  (`FROM legs l, LATERAL depth_metrics(l.venue, l.symbol)`). Literal calls are unchanged. Rows are
+  fetched concurrently (up to 8) and carry parent-row provenance for 1 -> N fan-out.
+- New `funding_history(venue, symbol, start_date, end_date)`: settled funding per named contract,
+  same columns as `funding()`, usable with column arguments.
+- Bitnomial order book: retry the "book changed before market status" snapshot race up to 3 times.
+- Correct OG funding timing: hourly history stamps repeat the most recently settled
+  rate, so map samples at T+1h through T+8h back to payment time T. The previous mapping
+  delayed settlements by eight hours. Use a fresh current-window estimate for the next
+  payment and label it provisional; the earlier "fixed one window ahead" interpretation
+  was incorrect. Add boundary, freshness, deduplication and contradictory-sample tests.
+
 ## 0.2.0 (2026-11-25)
 
 - Speaks VGI protocol 3.4: require vgi-python `>=0.55.2,<0.56`; uv.lock re-locked. This release

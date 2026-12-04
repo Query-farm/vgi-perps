@@ -14,6 +14,7 @@ segment into an account or order endpoint.
 from __future__ import annotations
 
 import atexit
+import random
 import threading
 import time
 from typing import Any
@@ -31,6 +32,14 @@ RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 RETRY_ATTEMPTS = 4
 RETRY_BASE_SECONDS = 0.5
 MAX_RETRY_AFTER_SECONDS = 20.0
+#: A 429 means "slow down", not "broken": wait longer for it (jittered 0.5, 1, 2, 4, 8, 8 s ~ 24 s in all) so threads
+#: that hit the limit together don't retry in lockstep. Kalshi sends no Retry-After.
+RATE_LIMIT_ATTEMPTS = 7
+MAX_BACKOFF_SECONDS = 8.0
+
+#: Client-side request rate per venue (requests/second, shared by every thread in the process). Kalshi's basic tier
+#: allows ~20 reads/s per key/IP; 12 leaves room for other processes (several dashboards can run at once).
+RATE_LIMITS: dict[str, float] = {"kalshi": 12.0}
 
 USER_AGENT = "vgi-perps-worker/0.1 (+https://query.farm)"
 
@@ -87,13 +96,49 @@ def _close_client() -> None:
 atexit.register(_close_client)
 
 
+class _RateLimiter:
+    """Token bucket: at most ``rate`` requests/s, bursts of ``rate``; thread-safe, blocks until a slot is free."""
+
+    def __init__(self, rate: float) -> None:
+        self.rate = rate
+        self.tokens = rate
+        self.stamp = time.monotonic()
+        self.lock = threading.Lock()
+
+    def acquire(self) -> None:
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.rate, self.tokens + (now - self.stamp) * self.rate)
+                self.stamp = now
+                if self.tokens >= 1:
+                    self.tokens -= 1
+                    return
+                wait = (1 - self.tokens) / self.rate
+            time.sleep(wait)
+
+
+_limiters: dict[str, _RateLimiter] = {}
+_limiters_lock = threading.Lock()
+
+
+def _throttle(venue: str) -> None:
+    """Block until ``venue``'s client-side rate limit allows another request (no-op for venues without one)."""
+    rate = RATE_LIMITS.get(venue)
+    if rate is None:
+        return
+    with _limiters_lock:
+        limiter = _limiters.setdefault(venue, _RateLimiter(rate))
+    limiter.acquire()
+
+
 def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
-    """Seconds to wait before the next attempt, honouring ``Retry-After``."""
+    """Seconds to wait before the next attempt, honouring ``Retry-After``; otherwise jittered exponential backoff."""
     if response is not None:
         retry_after = response.headers.get("retry-after", "")
         if retry_after.strip().isdigit():
             return min(float(retry_after), MAX_RETRY_AFTER_SECONDS)
-    return float(RETRY_BASE_SECONDS * (2**attempt))
+    return float(min(RETRY_BASE_SECONDS * (2**attempt), MAX_BACKOFF_SECONDS) * random.uniform(0.5, 1.5))
 
 
 def get_json(venue: str, url: str, params: dict[str, Any] | None = None) -> Any:
@@ -101,7 +146,8 @@ def get_json(venue: str, url: str, params: dict[str, Any] | None = None) -> Any:
 
     Replays a recording when ``PERPS_FIXTURES_DIR`` is set (see
     :mod:`perps_worker.replay`). Live requests retry 429/5xx and transport
-    errors with exponential backoff, honouring ``Retry-After``.
+    errors with jittered exponential backoff (longer for 429), honouring
+    ``Retry-After``, behind a per-venue client-side rate limit (:data:`RATE_LIMITS`).
 
     Args:
         venue: Venue name, used in error messages.
@@ -126,18 +172,21 @@ def get_json(venue: str, url: str, params: dict[str, Any] | None = None) -> Any:
     clean = {k: v for k, v in (params or {}).items() if v is not None}
     client = _shared_client()
     response: httpx.Response | None = None
-    for attempt in range(RETRY_ATTEMPTS):
-        last = attempt == RETRY_ATTEMPTS - 1
+    attempt = 0
+    while True:
+        _throttle(venue)
         try:
             response = client.get(url, params=clean)
         except httpx.TransportError:
-            if last:
+            if attempt >= RETRY_ATTEMPTS - 1:
                 raise
             response = None
         else:
-            if response.status_code not in RETRYABLE_STATUSES or last:
+            limit = RATE_LIMIT_ATTEMPTS if response.status_code == 429 else RETRY_ATTEMPTS
+            if response.status_code not in RETRYABLE_STATUSES or attempt >= limit - 1:
                 break
         time.sleep(_retry_delay(response, attempt))
+        attempt += 1
     assert response is not None
     if response.status_code >= 400:
         replay.record(key, response.status_code, response.text[:2000])

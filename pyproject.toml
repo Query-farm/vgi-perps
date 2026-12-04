@@ -1,6 +1,6 @@
 [project]
 name = "vgi-perps-worker"
-version = "0.2.0"
+version = "0.3.0"
 description = "Normalized cross-venue market data for US-regulated perpetual futures (Kalshi, Coinbase Derivatives, Bitnomial) with an offshore benchmark, as DuckDB SQL"
 readme = "README.md"
 license = "MIT"
@@ -13,6 +13,8 @@ dependencies = [
     "vgi-python[http]>=0.55.2,<0.56",
     # The one HTTP client for the US venues (perps_worker/http.py is the chokepoint).
     "httpx>=0.27",
+    # Public Bitnomial WebSocket snapshot only (perps_worker/bitnomial_book.py).
+    "aiohttp>=3.14.5",
     # Offshore benchmark only, through perps_worker/offshore_client.py (public fetch* allowlist).
     "ccxt>=4.5",
 ]

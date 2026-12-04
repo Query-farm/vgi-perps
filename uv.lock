@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -1361,9 +1361,10 @@ wheels = [
 
 [[package]]
 name = "vgi-perps-worker"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
+    { name = "aiohttp" },
     { name = "ccxt" },
     { name = "httpx" },
     { name = "vgi-python", extra = ["http"] },
@@ -1385,6 +1386,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.14.5" },
     { name = "ccxt", specifier = ">=4.5" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "vgi-python", extras = ["http"], specifier = ">=0.55.2,<0.56" },

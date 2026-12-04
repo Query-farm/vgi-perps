@@ -289,10 +289,11 @@ def test_bitnomial_funding_cursor_is_decoded_before_reuse(synthetic: Writer) -> 
     assert len(b.funding([b.instrument("PX")], T0, T1)) == 501
 
 
-def test_bitnomial_has_no_rest_book() -> None:
+def test_bitnomial_public_websocket_book() -> None:
     b = BitnomialAdapter()
-    with pytest.raises(VenueError, match="WebSocket"):
-        b.order_book(b.instrument("PBTCUCZ50"), 5)
+    bids, asks = b.order_book(b.instrument("PBTCUCZ50"), 1)
+    assert [(level.price, level.contracts) for level in bids] == [(72250.0, 2.0)]
+    assert [(level.price, level.contracts) for level in asks] == [(72255.0, 3.0)]
 
 
 # ------------------------------------------------------------------------ OG.com
@@ -325,13 +326,13 @@ def test_og_instrument_units() -> None:
     assert inst.extra["index_symbol"] == "BTC-USD-INDEX@CdnaMargined"
 
 
-def test_og_settlements_are_the_8h_stamps_and_sign_is_native() -> None:
+def test_og_hourly_samples_map_back_to_settlements_and_keep_native_sign() -> None:
     og = OgAdapter()
     start, end = datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 11, 2, 8, tzinfo=UTC)
     pts = sorted(og.funding([og.instrument("SEI-USD-PERP")], start, end), key=lambda p: p.funding_time)
     assert [p.funding_time.hour for p in pts] == [0, 8, 16, 0, 8]
     assert all(p.is_final and p.interval_hours == 8.0 for p in pts)
-    assert pts[2].rate == pytest.approx(-0.000205987)  # negative: shorts pay longs
+    assert pts[1].rate == pytest.approx(-0.000205987)  # negative: shorts pay longs
 
 
 def test_og_mark_rate_settles_at_next_funding_time() -> None:
@@ -340,7 +341,7 @@ def test_og_mark_rate_settles_at_next_funding_time() -> None:
     (mark,) = og.marks([og.instrument("BTC-USD-PERP")])
     assert mark.next_funding_time == datetime(2026, 11, 13, 8, tzinfo=UTC)  # PERPS_NOW 01:20Z
     assert mark.funding_time == datetime(2026, 11, 13, tzinfo=UTC)
-    assert mark.funding_rate == 0.0001 and mark.funding_rate_is_estimate is False
+    assert mark.funding_rate == 0.0001 and mark.funding_rate_is_estimate is True
 
 
 def test_og_trades_page_boundary_emits_each_trade_once(synthetic: Writer) -> None:

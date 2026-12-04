@@ -22,6 +22,8 @@ from .common import (
     ArgumentError,
     EndArg,
     RequiredVenueArg,
+    RowScan,
+    RowVenueArg,
     StartArg,
     SymbolArg,
     UnderlyingArg,
@@ -187,6 +189,80 @@ class Funding(VenueScan[FundingArgs]):
         return [funding_row(p) for p in points], None
 
 
+# ------------------------------------------------------------- funding_history
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class FundingHistoryArgs:
+    """Arguments for ``funding_history(venue, symbol, start_date, end_date)``."""
+
+    venue: RowVenueArg
+    symbol: SymbolArg
+    start_date: StartArg
+    end_date: EndArg
+
+
+class FundingHistory(RowScan[FundingHistoryArgs]):
+    """Settled funding for one contract; venue and symbol may be columns (LATERAL)."""
+
+    FIXED_SCHEMA: ClassVar[pa.Schema] = FUNDING_SCHEMA
+
+    class Meta:
+        """Function metadata."""
+
+        name = "funding_history"
+        description = (
+            "Settled funding history for named contracts (venue, symbol), positive = longs pay shorts; the "
+            "contracts may come from a table via LATERAL"
+        )
+        tags = {
+            **object_tags(
+                title="Funding History by Contract",
+                category="market_data",
+                keywords="funding rate, funding history, per contract, lateral, basket, carry",
+                doc_llm=(
+                    "Same columns and sign as `funding()` but for named contracts: "
+                    "`funding_history('bitnomial', 'PETHULZ50', start_date := now() - INTERVAL 30 DAY)`. Venue and "
+                    "symbol are positional and may be columns of another table, so a LATERAL join covers a basket "
+                    "in one query (see the examples). "
+                    "`start_date`/`end_date` (`TIMESTAMPTZ`) are bind-time options shared by every row (default "
+                    "the last 7 days). Settled rates only (`is_final` = true); use `funding(include_estimates := "
+                    "true)` or `kalshi_funding_nowcast` for the in-progress window."
+                ),
+                doc_md=(
+                    "## funding_history(venue, symbol, start_date := NULL, end_date := NULL)\n\nSettled funding "
+                    "for one contract per input row; accepts column arguments."
+                ),
+            ),
+            "vgi.result_columns_schema": result_columns(FUNDING_SCHEMA),
+        }
+        examples = [
+            FunctionExample(
+                sql=(
+                    "SELECT funding_time, rate_bps FROM perps.main.funding_history('bitnomial', 'PETHULZ50', "
+                    "start_date := now() - INTERVAL 3 DAY) ORDER BY funding_time DESC"
+                ),
+                description="Bitnomial's last three days of funding on the small ETH perp",
+            ),
+            FunctionExample(
+                sql=(
+                    "SELECT f.symbol, avg(f.rate_annualized) AS apr FROM (VALUES ('kalshi', 'KXETHPERP'), "
+                    "('bitnomial', 'PETHULZ50')) l(venue, symbol), LATERAL perps.main.funding_history(l.venue, "
+                    "l.symbol, start_date := now() - INTERVAL 30 DAY) f GROUP BY f.symbol"
+                ),
+                description="30-day average funding for a long/short pair, one query",
+            ),
+        ]
+
+    @classmethod
+    def produce(cls, params: Any, adapter: Adapter, cursor: str) -> tuple[list[dict[str, Any]], str | None]:
+        """Settled history for the row's contract."""
+        start, end = window(params.args.start_date, params.args.end_date)
+        inst = adapter.instrument(params.args.symbol)
+        points = sorted(adapter.funding([inst], start, end), key=lambda p: p.funding_time)
+        return [funding_row(p) for p in points], None
+
+
 # ----------------------------------------------------------------------- marks
 
 MARKS_SCHEMA = build_schema(
@@ -343,7 +419,7 @@ BOOK_SCHEMA = build_schema(
 class BookArgs:
     """Arguments for ``order_book(venue, symbol, depth := 50)``."""
 
-    venue: RequiredVenueArg
+    venue: RowVenueArg
     symbol: SymbolArg
     depth: Annotated[int, Arg("depth", default=50, doc="Levels per side, 1 to 500 (default 50).", ge=1, le=500)]
 
@@ -375,9 +451,7 @@ def book_rows(adapter: Adapter, symbol: str, depth: int) -> list[dict[str, Any]]
     return rows
 
 
-@init_single_worker
-@bind_fixed_schema
-class OrderBook(VenueScan[BookArgs]):
+class OrderBook(RowScan[BookArgs]):
     """Aggregated order book, normalized units."""
 
     FIXED_SCHEMA: ClassVar[pa.Schema] = BOOK_SCHEMA
@@ -397,10 +471,13 @@ class OrderBook(VenueScan[BookArgs]):
                 keywords="order book, depth, liquidity, bids, asks, l2, market depth, cumulative depth",
                 doc_llm=(
                     "Current aggregated book for one contract: `order_book('kalshi', 'KXBTCPERP', depth := 20)`. "
-                    "The venue and symbol are positional (symbol from instruments().symbol). One row per level "
+                    "The venue and symbol are positional (symbol from instruments().symbol) and may be columns of "
+                    "another table, so a LATERAL join fetches several books in one query (see the examples). "
+                    "One row per level "
                     "and side: `side` ('bid'/'ask'), `level` (1 = best), `price` per underlying unit, "
                     "`size_contracts`, `size_base` (underlying units), `size_usd`, `cum_usd` (cumulative per "
-                    "side). Bitnomial books are WebSocket-only and raise an error."
+                    "side). Bitnomial uses a public full WebSocket snapshot and requires Open status; "
+                    "source timestamps and ack IDs are preserved when PERPS_RECORD_DIR is configured."
                 ),
                 doc_md="## order_book(venue, symbol, depth := 50)\n\nNormalized L2 book with cumulative notional.",
             ),
@@ -420,6 +497,14 @@ class OrderBook(VenueScan[BookArgs]):
                     "'BIP-20DEC30-CDE', depth := 5) ORDER BY side, level"
                 ),
                 description="Top five levels of Coinbase's nano BTC perp",
+            ),
+            FunctionExample(
+                sql=(
+                    "SELECT o.symbol, o.side, o.price FROM (VALUES ('kalshi', 'KXETHPERP'), ('bitnomial', "
+                    "'PETHULZ50')) l(venue, symbol), LATERAL perps.main.order_book(l.venue, l.symbol, depth := 1) o "
+                    "ORDER BY o.symbol, o.side"
+                ),
+                description="Best bid and ask on two venues' ETH perps in one query (column arguments)",
             ),
         ]
 

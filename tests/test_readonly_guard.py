@@ -17,8 +17,9 @@ from typing import Any
 
 import pytest
 
-from perps_worker import http, offshore_client
+from perps_worker import bitnomial_book, http, offshore_client
 from perps_worker.model import Instrument
+from perps_worker.venues.base import VenueError
 from perps_worker.venues.coinbase import CoinbaseAdapter
 from perps_worker.venues.kalshi import KalshiAdapter
 
@@ -63,6 +64,43 @@ def test_single_http_chokepoint() -> None:
 
 def test_single_ccxt_chokepoint() -> None:
     assert _importers("ccxt") == ["offshore_client.py"]
+
+
+def test_single_public_websocket_chokepoint() -> None:
+    assert _importers("aiohttp") == ["bitnomial_book.py"]
+    assert bitnomial_book.URL == "wss://bitnomial.com/exchange/ws"
+    assert bitnomial_book.subscription("PBTCUCZ50") == {
+        "type": "subscribe",
+        "product_codes": [],
+        "channels": [
+            {"name": "book", "product_codes": ["PBTCUCZ50"]},
+            {"name": "status", "product_codes": ["PBTCUCZ50"]},
+        ],
+    }
+    calls = []
+    for path, text in _sources():
+        for node in ast.walk(ast.parse(text)):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"send_json", "send_str", "send_bytes", "ws_connect"}
+            ):
+                calls.append((path.name, node.func.attr, ast.unparse(node)))
+    assert sorted(calls) == [
+        ("bitnomial_book.py", "send_json", "ws.send_json(subscription(symbol))"),
+        (
+            "bitnomial_book.py",
+            "ws_connect",
+            "session.ws_connect(URL, timeout=aiohttp.ClientWSTimeout(ws_receive=TIMEOUT_SECONDS, ws_close=1), "
+            "max_msg_size=MAX_MESSAGE_BYTES)",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("symbol", ["", "*", "BTC/USDT", 'PBTCUCZ50"}', "../../orders", "a", "BTC\n"])
+def test_websocket_rejects_nonliteral_symbols(symbol: str) -> None:
+    with pytest.raises(VenueError, match="invalid book symbol"):
+        bitnomial_book.subscription(symbol)
 
 
 def test_ccxt_allowlist_is_public_market_data_only() -> None:

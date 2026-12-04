@@ -45,6 +45,11 @@ tasks:
   - name: eth_marks
     check_sql: >-
       SELECT count(*) = 1 AND bool_and(mark_price > 100) FROM perps.main.marks(venue := 'coinbase', underlying := 'ETH')
+  - name: basket_funding_history
+    check_sql: >-
+      SELECT count(*) = 2 AND bool_and(n BETWEEN 8 AND 10) FROM (SELECT f.symbol, count(*) AS n FROM (VALUES ('kalshi',
+      'KXETHPERP'), ('bitnomial', 'PETHULZ50')) l(venue, symbol), LATERAL perps.main.funding_history(l.venue, l.symbol,
+      start_date := now() - INTERVAL 3 DAY) f GROUP BY f.symbol)
   - name: kalshi_book_levels
     check_sql: >-
       SELECT count(*) = 5 FROM perps.main.order_book('kalshi', 'KXBTCPERP', depth := 5) WHERE side = 'bid'

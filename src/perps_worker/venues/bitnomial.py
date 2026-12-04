@@ -13,7 +13,7 @@ Normalization (see docs/VENUES.md):
 * Product data's ``mark_price`` is the mark at the last funding calculation, not
   a live mark, so ``marks()`` stamps it with that interval's close and pairs it
   with the same interval's ``price_index``.
-* Order book and trades are WebSocket-only, so they are unsupported here.
+* Order books use a public WebSocket snapshot; trades remain unsupported.
 * Rate limit: 200 requests per 5 minutes (HTTP 403 beyond it).
 """
 
@@ -24,8 +24,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import unquote
 
-from .. import http
-from ..model import Candle, FundingPoint, Instrument, Mark
+from .. import bitnomial_book, http
+from ..model import BookLevel, Candle, FundingPoint, Instrument, Mark
 from ..normalize import parse_iso, to_float
 from .base import Adapter, Capability, VenueError
 
@@ -97,7 +97,7 @@ class BitnomialAdapter(Adapter):
         ),
         "premium_index": Capability("unsupported", False, "n/a", "only price_index and mark at each funding"),
         "open_interest": Capability("supported", False, "current; daily via /web/charts/voi", "/prod/product/data/"),
-        "order_book": Capability("unsupported", False, "n/a", "WebSocket only (wss://bitnomial.com/exchange/ws)"),
+        "order_book": Capability("supported", False, "current snapshot", "public WebSocket book + Open status"),
         "trades": Capability("unsupported", False, "n/a", "WebSocket only; REST has block trades only"),
         "candles": Capability("partial", False, "daily bars only", "GET /web/charts/price/{id} (marked non-stable)"),
         "maintenance_margin": Capability(
@@ -108,6 +108,14 @@ class BitnomialAdapter(Adapter):
     def raw_specs(self) -> list[dict[str, Any]]:
         """Active product specs, every type."""
         return _as_list(_get("/prod/product/specs/", {"active": "true"}))
+
+    def order_book(self, inst: Instrument, depth: int) -> tuple[list[BookLevel], list[BookLevel]]:
+        """Public full snapshot; native ticks become prices per base unit."""
+        bids, asks = bitnomial_book.snapshot(inst.symbol)
+        return (
+            [BookLevel(price * inst.price_factor, quantity) for price, quantity in bids[:depth]],
+            [BookLevel(price * inst.price_factor, quantity) for price, quantity in asks[:depth]],
+        )
 
     def raw_data(self) -> list[dict[str, Any]]:
         """Today's data for active products (prices in ticks)."""

@@ -15,11 +15,11 @@ is queryable: `SELECT * FROM perps.main.capabilities()`.
 |---|---|---|---|---|---|---|---|
 | instruments | S | S (Advanced Trade) | S | S | S | S¹ | S¹ |
 | funding history | S, since listing | P: latest hourly rate only; full history A (FairX) | S, since 2026-05-16 | S, about 14 days | S | S¹ | S¹ |
-| funding estimate | S (1 call/market) | - | S (1 call/product) | S (fixed one window ahead) | S | S¹ | S¹ |
+| funding estimate | S (1 call/market) | - | S (1 call/product) | S (current-window estimate) | S | S¹ | S¹ |
 | mark / index | S / S | P: mid (no public mark) / S | P: mark + index as of last funding | S / S (per minute) | S / S | S¹ | S¹ |
 | premium index | S (per second, ≤1h windows) | - | - (only at each funding) | - | - | - | - |
 | open interest | S (+ hourly in candles) | S | S | S | P | P¹ | P¹ |
-| order book | S (depth ≤100, or all) | S | - (WebSocket only) | S (≤50) | S | S¹ | S¹ |
+| order book | S (depth ≤100, or all) | S | S (public WebSocket snapshot) | S (≤50) | S | S¹ | S¹ |
 | trades | S (cursor) | S (time-window paging) | - (WebSocket; REST is block trades only) | S (150/page) | - (needs a wallet address) | P¹ | P¹ |
 | candles | S 1m/1h/1d | S 1m/1h/1d (350/call) | P: daily, `/web` "non-stable" | S 1m/1h/1d (300/call) | S | S¹ | S¹ |
 | maintenance-margin schedule | - A (portfolio VaR model) | - (initial rates only) | - (rate unlabelled) | - (max leverage only) | S (documented rule) | - A | - |
@@ -61,6 +61,19 @@ them as `status = 'error'` and cross-venue queries skip them with a warning.
   `tests/test_live.py::test_kalshi_funding_formula_reproduces_the_last_settlements`
   re-checks it against live settlements. `exclude` markets (single-stock perps) are not
   yet verified.
+- **Gold uses a different rule (*verified* 2026-11-16, KXGOLDPERP):** daily windows
+  `[previous 15:00 UTC, 15:00 UTC)` settle at the **plain (unweighted) mean** of the
+  per-second premium, with **scheduled pauses left out** of both sums: 17:00:00-17:01:59 ET
+  Monday-Friday and 03:00-04:59 ET Saturday. Unscheduled zero stretches still count as 0
+  (`dampen`), e.g. a 2-hour run at 03:00 ET on Thu 2026-11-12. The premium API reports paused
+  seconds as `"0"` with no flag, so the schedule is hard-coded (`_GOLD_PAUSES` in
+  `venues/kalshi.py`). Ten settlements (2026-11-06 to 11-16) reproduce to 1e-13 bp, four older
+  ones to 2e-5 bp; deadband 0.002% (Mon 2026-11-16: 0.097 bp settled at 0). The linear rule
+  misses gold by up to 1.7 bp and the plain mean without pauses by up to 0.7 bp (Saturdays).
+  `kalshi_funding_nowcast` reports it as `method = 'kalshi_uniform_twap_paused_v1'`.
+  **Silver and WTI fit neither rule** (Sat 2026-11-14 silver: settled 4.46 bp, uniform 1.42,
+  linear 0.40), probably because closed-market hours are excluded differently; other daily
+  markets still use the linear rule and are unverified.
 - **Listings (*probed*):** 126 markets (86 active): 94 Equities, 19 Crypto, 6 Metals,
   4 Energy, 3 Indices. **Single-stock perps are live** (AAPL, TSLA, NVDA, ... 58 with
   funding in the 8 days to 2026-11-12); their first funding is 2026-11-05, consistent with
@@ -161,6 +174,17 @@ them as `status = 'error'` and cross-venue queries skip them with a warning.
 - **Marks:** product data's `mark_price` equals the mark at the last funding calculation
   (*probed*), so `marks()` stamps it with that interval's close and pairs it with that
   interval's `price_index` (`mark_source = 'last_funding_mark'`).
+- **Order book:** public `wss://bitnomial.com/exchange/ws`, without credentials, using
+  only `subscribe` to the `book` and `status` channels. The worker requires a full
+  snapshot and an `Open` status, with a 20-second deadline. It rejects closed,
+  halted, malformed, crossed/locked books and intervening newer deltas while
+  waiting for status. Prices are native ticks multiplied by `price_increment`;
+  quantities are contracts multiplied by `contract_size` for base units. The
+  `PERPS_RECORD_DIR` recording retains source timestamps, ack IDs, status and local
+  receipt time; the existing SQL book schema has no timestamp column. A snapshot
+  does not guarantee an order fill. See [book](https://bitnomial.com/exchange/docs/api/websocket/book/),
+  [subscribe](https://bitnomial.com/exchange/docs/api/websocket/subscribe/) and
+  [status](https://bitnomial.com/exchange/docs/api/websocket/status/).
 - **Rate limit:** "200 requests per 5 minutes. Exceeding this returns HTTP 403"
   ([REST overview](https://bitnomial.com/exchange/docs/api/rest/overview)). Per-product
   estimate calls are therefore made only for ≤6 contracts.
@@ -196,17 +220,21 @@ them as `status = 'error'` and cross-venue queries skip them with a warning.
   outer clamp to a floor and cap. *Probed*: BTC, ETH, SOL and HYPE sat at 0.0001 (10.95%/yr)
   for every hour of the 14-day history; SEI and ZEC went negative in late October and
   early November.
-- **Funding history:** `get-valuations?valuation_type=funding_hist` is stamped **hourly**,
-  newest first, but the value changes only in 8-hour blocks `T-7h .. T` for each funding
-  time `T` (*probed*). The point stamped at `T` is taken as the settlement at `T`. About 14
-  days are kept.
-- **Next rate (inferred, *probed* once):** `valuation_type=estimated_funding_rate` (per
-  minute, about 1000 minutes kept) drifts during a window. On 2026-11-13 the SEI estimate
-  reached 0.000073951 just before 08:00 UTC, and the funding history then showed
-  0.000073951 for the 09:00–15:00 stamps. So the rate settling at the next funding time
-  `N` is fixed in advance: it is the last estimate before `N - 8h`. `funding_estimates()`
-  reports it with `is_final = false`. Crypto.com's own documentation of these series
-  refused automated fetches (HTTP 403); this mapping is an observation, not a quote.
+- **Funding history (corrected 2026-12-02):** `funding_rate` is the most recently settled
+  rate. `funding_hist` repeats it in hourly ending samples `T+1h .. T+8h` for the payment
+  at `T`; the exact `T+8h` stamp still describes the earlier payment. About 14 days are
+  kept. The worker deduplicates those samples and maps them back to `T`, requesting the
+  first following hour for an explicit historical endpoint. Before that first sample,
+  a fresh `funding_rate` observation supplies the latest settlement.
+- **Current estimate (corrected 2026-12-02):** `estimated_funding_rate` is the provisional
+  rate for the current funding window, not a rate locked one window ahead. Use its latest
+  sample within that window; stale prior-window estimates return NULL. Both `funding()`
+  estimates and `marks().funding_rate_is_estimate` identify it as provisional.
+  The [US FCM API docs](https://exchange-developer.crypto.com/fcm-b2c-margined/v1/docs/api/rest-single-page/)
+  define these meanings. Live HYPE observations verified the mapping: the 2026-12-01
+  15:59:59 estimate was 1.88398 bp, `funding_rate` changed to it at 16:00:00.004, and
+  `funding_hist` repeated it at 17:00 through 00:00. The previous adapter placed this
+  payment eight hours late and incorrectly inferred a locked next-window rate.
 - **Paging:** `get-trades` max `count` 150 (151 → `Invalid count`), newest first,
   `start_ts` inclusive, `end_ts` exclusive (*probed*); the adapter drops a full page's
   oldest millisecond and resumes with `end_ts` just after it. `get-candlestick` returns at

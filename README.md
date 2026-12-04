@@ -47,7 +47,7 @@ LOAD vgi FROM query_farm;
 
 ATTACH 'perps' AS perps (
   TYPE vgi,
-  LOCATION 'uvx --from git+https://github.com/Query-farm/vgi-perps@v0.2.0 vgi-perps-worker'
+  LOCATION 'uvx --from git+https://github.com/Query-farm/vgi-perps@v0.3.0 vgi-perps-worker'
 );
 
 -- Which venues are reachable right now

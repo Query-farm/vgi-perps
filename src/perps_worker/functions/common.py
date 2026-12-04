@@ -5,13 +5,17 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Annotated, Any, ClassVar
 
 import pyarrow as pa
 from vgi.arguments import Arg
-from vgi.table_function import OutputCollector, ProcessParams, TableFunctionGenerator
+from vgi.invocation import BindResponse
+from vgi.table_function import BindParams, OutputCollector, ProcessParams, TableFunctionGenerator
+from vgi.table_in_out_function import RowTransformFunction
 from vgi_rpc import ArrowSerializableDataclass
 from vgi_rpc.log import Level
 
@@ -41,6 +45,8 @@ VenueArg = Annotated[
 RequiredVenueArg = Annotated[
     str, Arg(0, doc=f"Venue to query: one of {', '.join(VENUE_NAMES)}.", choices=[*VENUE_NAMES])
 ]
+#: Positional per-row input of a RowScan function (an input column, so ``venues.get`` also validates it per row).
+RowVenueArg = Annotated[str, Arg(0, doc=f"Venue to query: one of {', '.join(VENUE_NAMES)}.", choices=[*VENUE_NAMES])]
 SymbolArg = Annotated[
     str, Arg(1, doc="Venue-native contract symbol, as in instruments().symbol, e.g. 'KXBTCPERP' or 'BIP-20DEC30-CDE'.")
 ]
@@ -213,6 +219,78 @@ class VenueScan[TArgs](TableFunctionGenerator[TArgs, ScanState]):
             state.cursor = ""
         state.emitted += len(rows)
         emit_rows(out, params, rows)
+
+
+#: Most input rows a RowScan fetches at once (each row is one or more venue requests).
+ROW_FETCH_THREADS = 8
+
+
+class RowScan[TArgs](RowTransformFunction[TArgs]):
+    """A per-contract function that also accepts column arguments: ``FROM t, LATERAL f(t.venue, t.symbol)``.
+
+    The positional args (named in ``INPUTS``) are per-row input columns; named args stay bind-time options. A
+    literal call (``f('kalshi', 'KXBTCPERP')``) is one input row, so existing literal callers see no change.
+    Subclasses implement :meth:`produce` exactly as a :class:`VenueScan` does, reading every argument from
+    ``params.args``: for each input row it is called with the row's values merged into the named options, and
+    paged until it returns no cursor. Rows are fetched concurrently (``ROW_FETCH_THREADS``) and emitted in input
+    order as one batch. A NULL input skips its row; any error fails the query, as a single-venue VenueScan does.
+    """
+
+    FIXED_SCHEMA: ClassVar[pa.Schema]
+    INPUTS: ClassVar[tuple[str, ...]] = ("venue", "symbol")
+
+    @classmethod
+    def on_bind(cls, params: BindParams[TArgs]) -> BindResponse:
+        """Return the fixed output columns."""
+        return BindResponse(output_schema=cls.FIXED_SCHEMA)
+
+    @classmethod
+    def venue_list(cls, params: Any) -> list[Adapter]:
+        """Return the row's venue (override for single-venue functions)."""
+        return select(params.args.venue)
+
+    @classmethod
+    def produce(cls, params: Any, adapter: Adapter, cursor: str) -> tuple[list[dict[str, Any]], str | None]:
+        """Return rows for one input row on one venue (one page) and a next cursor for more."""
+        raise NotImplementedError
+
+    @classmethod
+    def row_params(cls, params: ProcessParams[TArgs], values: dict[str, Any]) -> SimpleNamespace:
+        """Build a params stand-in whose ``args`` holds the named options plus this row's input values."""
+        named = {f.name: getattr(params.args, f.name, None) for f in fields(params.args)}  # type: ignore[arg-type]
+        return SimpleNamespace(args=SimpleNamespace(**{**named, **values}), output_schema=params.output_schema)
+
+    @classmethod
+    def rows_for(cls, params: SimpleNamespace) -> list[dict[str, Any]]:
+        """Fetch every page of every venue for one input row."""
+        out: list[dict[str, Any]] = []
+        for adapter in cls.venue_list(params):
+            cursor: str | None = ""
+            while cursor is not None:
+                rows, cursor = cls.produce(params, adapter, cursor)
+                out.extend(rows)
+        return out
+
+    @classmethod
+    def process(cls, params: ProcessParams[TArgs], state: None, batch: pa.RecordBatch, out: OutputCollector) -> None:
+        """Emit one output batch per input batch, rows in input order."""
+        cols = {name: batch.column(name).to_pylist() for name in cls.INPUTS}
+        todo: list[tuple[int, SimpleNamespace]] = []
+        for i in range(batch.num_rows):
+            values = {name: cols[name][i] for name in cls.INPUTS}
+            if all(v is not None for v in values.values()):
+                todo.append((i, cls.row_params(params, values)))
+        if len(todo) <= 1:
+            results = [cls.rows_for(p) for _, p in todo]
+        else:
+            with ThreadPoolExecutor(max_workers=min(ROW_FETCH_THREADS, len(todo))) as pool:
+                results = list(pool.map(cls.rows_for, [p for _, p in todo]))
+        # parent_rows: the input row behind each output row, so LATERAL can fan out (1 -> N) or drop (1 -> 0).
+        parents = [i for (i, _), rows in zip(todo, results, strict=True) for _ in rows]
+        out.emit(  # type: ignore[call-arg]
+            pa.RecordBatch.from_pylist([r for rows in results for r in rows], schema=params.output_schema),
+            parent_rows=parents,
+        )
 
 
 def instrument_row(inst: Instrument) -> dict[str, Any]:

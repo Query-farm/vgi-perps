@@ -1,0 +1,15 @@
+{
+  "_fixture_kind": "synthetic: current-window estimate for deterministic pinned NOW; not a historical venue recording",
+  "key": "GET https://api.crypto.com/fcm/v1/public/get-valuations?count=1&end_ts=1794532800001&instrument_name=BTC-USD-PERP&valuation_type=estimated_funding_rate",
+  "status": 200,
+  "body": {
+    "result": {
+      "data": [
+        {
+          "t": 1794532740000,
+          "v": "0.0001"
+        }
+      ]
+    }
+  }
+}

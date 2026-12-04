@@ -204,6 +204,9 @@ PREMIUM_INDEX_SCHEMA = build_schema(
 )
 
 
+_PREMIUM_MAX_WINDOW = timedelta(days=7, hours=1)  # ~169 hourly calls; +1h slack for now() skew
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class PremiumIndexArgs:
     """Arguments for ``raw_kalshi_premium_index(symbol, start_date, end_date)``."""
@@ -228,7 +231,7 @@ class RawKalshiPremiumIndex(_NoArgsVenue, VenueScan[PremiumIndexArgs]):
         """Function metadata."""
 
         name = "raw_kalshi_premium_index"
-        description = "Kalshi's per-second premium index (impact book vs index) for one market, windows up to one hour"
+        description = "Kalshi's per-second premium index (impact book vs index) for one market, up to seven days"
         tags = {
             **object_tags(
                 title="Kalshi Per-Second Premium Index",
@@ -237,13 +240,14 @@ class RawKalshiPremiumIndex(_NoArgsVenue, VenueScan[PremiumIndexArgs]):
                 doc_llm=(
                     "Kalshi's informational per-second premium index for one market: "
                     "`raw_kalshi_premium_index('KXBTCPERP', start_date := now() - INTERVAL 5 MINUTE)`. The "
-                    "window must be at most one hour (default: the last 10 minutes). `premium_index` is a "
+                    "window may be up to seven days (default: the last 10 minutes; fetched as concurrent hourly calls, "
+                    "and Kalshi keeps only recent weeks). `premium_index` is a "
                     "signed fraction (also as `premium_bps`); 0 means no measurable premium that second. "
                     "Kalshi says it may not exactly match the values used for funding."
                 ),
                 doc_md=(
                     "## raw_kalshi_premium_index(symbol, start_date := NULL, end_date := NULL)\n\n"
-                    "Per-second premium index, at most one hour per call."
+                    "Per-second premium index, windows up to seven days (hourly calls, concurrent)."
                 ),
             ),
             "vgi.result_columns_schema": result_columns(PREMIUM_INDEX_SCHEMA),
@@ -272,10 +276,13 @@ class RawKalshiPremiumIndex(_NoArgsVenue, VenueScan[PremiumIndexArgs]):
         """Points in the window."""
         assert isinstance(adapter, KalshiAdapter)
         start, end = window(params.args.start_date, params.args.end_date, default=timedelta(minutes=10))
+        if end <= start or end - start > _PREMIUM_MAX_WINDOW:
+            raise ValueError("raw_kalshi_premium_index: the window must be positive and at most seven days")
         inst = adapter.instrument(params.args.symbol)
         return [
             {"symbol": inst.symbol, "ts": ts, "premium_index": v, "premium_bps": v * 10_000.0}
-            for ts, v in adapter.premium_index(inst, start, end)
+            for points in adapter.premium_chunks(inst, start, end)
+            for ts, v in points
         ], None
 
 

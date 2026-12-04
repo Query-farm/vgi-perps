@@ -273,6 +273,9 @@
           "binance"
         ],
         [
+          "bitnomial"
+        ],
+        [
           "bybit"
         ],
         [
@@ -286,6 +289,24 @@
         ],
         [
           "og"
+        ]
+      ]
+    },
+    {
+      "name": "Bitnomial public book ticks and contracts",
+      "sql": "SELECT side, price, size_contracts, size_base FROM perps.main.order_book('bitnomial', 'PBTCUCZ50', depth := 1) ORDER BY side",
+      "rows": [
+        [
+          "ask",
+          72255.0,
+          3.0,
+          0.03
+        ],
+        [
+          "bid",
+          72250.0,
+          2.0,
+          0.02
         ]
       ]
     }

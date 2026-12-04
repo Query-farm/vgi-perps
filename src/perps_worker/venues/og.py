@@ -18,16 +18,16 @@ Normalization (see docs/VENUES.md):
 * Funding is paid at 00:00, 08:00 and 16:00 UTC and "the rate is shown as an
   amount per eight-hour interval" (OG.com help, Funding Payments); positive =
   longs pay shorts (Nadex Rule 16.14). No flip.
-* ``get-valuations?valuation_type=funding_hist`` is stamped **hourly** but its
-  value changes only in 8-hour blocks covering ``T-7h .. T`` for each funding
-  time ``T``; the point stamped at ``T`` is taken as the rate settled at ``T``.
-  Retention is about 14 days.
-* ``valuation_type=estimated_funding_rate`` (per minute, about 1000 minutes
-  kept) tracks the premium during a window; its last value before a window opens
-  is the rate the funding history then shows for that window (observed on
-  SEI-USD-PERP, 2026-11-13). So the rate settling at the next funding time ``N``
-  is the last estimate before ``N - 8h``: it is fixed in advance, and
-  :meth:`OgAdapter.funding_estimates` reports it as not final until ``N``.
+* ``funding_rate`` is the most recently settled rate. ``funding_hist`` samples it
+  hourly: stamps ``T+1h .. T+8h`` repeat the rate settled at ``T``. A stamp exactly
+  at the next funding boundary still represents the previous settlement. Retention
+  is about 14 days. Mapping those stamps directly to payments delays history by 8h.
+* ``estimated_funding_rate`` is the estimate for the CURRENT funding window, not
+  a rate fixed one window ahead. Use its latest fresh sample and label it estimated.
+  This matches the US FCM API documentation generated 2026-11-20 and live HYPE
+  observations on 2026-12-01: the 15:59 estimate became ``funding_rate`` at 16:00,
+  then appeared in ``funding_hist`` at 17:00 through 00:00. Documentation:
+  https://exchange-developer.crypto.com/fcm-b2c-margined/v1/docs/api/rest-single-page/
 * ``get-trades`` returns at most 150 trades, newest first; ``end_ts`` is
   exclusive and ``start_ts`` inclusive. ``get-candlestick`` returns at most
   300 bars, the latest in the requested range.
@@ -42,7 +42,7 @@ from typing import Any
 from .. import http, replay
 from ..model import BookLevel, Candle, FundingPoint, Instrument, Mark, Trade
 from ..normalize import from_epoch_ms, to_float
-from .base import Adapter, Capability
+from .base import Adapter, Capability, VenueError
 
 DEFAULT_BASE_URL = "https://api.crypto.com/fcm/v1/public"
 
@@ -81,6 +81,11 @@ def is_funding_time(when: datetime) -> bool:
     """Return whether ``when`` is exactly 00:00, 08:00 or 16:00 UTC."""
     when = when.astimezone(UTC)
     return when.hour % FUNDING_HOURS == 0 and when.minute == 0 and when.second == 0 and when.microsecond == 0
+
+
+def history_settlement_time(sample_time: datetime) -> datetime:
+    """Map an hourly ending stamp to the settlement whose rate it repeats."""
+    return next_funding_time(sample_time - timedelta(microseconds=1)) - timedelta(hours=FUNDING_HOURS)
 
 
 def instrument_from_row(row: dict[str, Any]) -> Instrument:
@@ -130,10 +135,10 @@ class OgAdapter(Adapter):
     capabilities = {
         "instruments": Capability("supported", False, "current", "GET get-instruments?inst_type=PERPETUAL_SWAP"),
         "funding_history": Capability(
-            "supported", False, "about 14 days", "get-valuations funding_hist (hourly stamps, 8h rate)"
+            "supported", False, "about 14 days", "hourly ending samples mapped back to the most recent settlement"
         ),
         "funding_estimate": Capability(
-            "supported", False, "next funding time", "rate fixed one window ahead (last estimate before it opens)"
+            "supported", False, "current funding window", "latest current-window estimate; not locked ahead"
         ),
         "marks": Capability("supported", False, "current", "get-tickers + get-valuations mark_price/index_price"),
         "premium_index": Capability(
@@ -174,33 +179,56 @@ class OgAdapter(Adapter):
         return sorted(out)
 
     def funding(self, instruments: list[Instrument], start: datetime, end: datetime) -> list[FundingPoint]:
-        """Settled funding: the hourly ``funding_hist`` points stamped at a funding time."""
-        hours = int((end - start).total_seconds() // 3600) + 2
-        out = []
+        """Deduplicate hourly samples of settled funding, preserving actual payment times."""
+        now = replay.now()
+        if start > now:
+            return []
+        latest_wanted = next_funding_time(min(end, now)) - timedelta(hours=FUNDING_HOURS)
+        # The first history sample for a settlement T is stamped T+1h. Read that
+        # extra hour when an explicit historical end lies at/just after T.
+        query_end = min(now, max(end, latest_wanted + timedelta(hours=1)))
+        hours = int((query_end - start).total_seconds() // 3600) + 2
+        out: list[FundingPoint] = []
         for inst in instruments:
             series = self._valuations(
                 inst.symbol,
                 "funding_hist",
                 count=min(max(hours, 1), _MAX_HIST_POINTS),
                 start=start,
-                end=end + timedelta(milliseconds=1),
+                end=query_end + timedelta(milliseconds=1),
             )
+            settled: dict[datetime, float] = {}
             for when, rate in series:
-                if is_funding_time(when) and start <= when <= end:
-                    out.append(FundingPoint(inst, when, rate, float(FUNDING_HOURS), True))
+                payment_time = history_settlement_time(when)
+                if start <= payment_time <= end:
+                    if payment_time in settled and settled[payment_time] != rate:
+                        raise VenueError(
+                            f"og inconsistent funding samples for {inst.symbol} at {payment_time.isoformat()}"
+                        )
+                    settled[payment_time] = rate
+            current_settlement = next_funding_time(now) - timedelta(hours=FUNDING_HOURS)
+            if start <= current_settlement <= end and current_settlement not in settled:
+                # Within the first hour, funding_hist may not have published T+1h
+                # yet. funding_rate is explicitly the most recently settled rate.
+                recent = self._valuations(inst.symbol, "funding_rate", count=1, end=now + timedelta(milliseconds=1))
+                if recent and current_settlement <= recent[-1][0] <= now:
+                    settled[current_settlement] = recent[-1][1]
+            out.extend(
+                FundingPoint(inst, when, rate, float(FUNDING_HOURS), True) for when, rate in sorted(settled.items())
+            )
         return out
 
     def _next_rate(self, inst: Instrument, now: datetime) -> FundingPoint | None:
-        """Return the rate settling at the next funding time: the last estimate before that window opened."""
+        """Return the latest fresh estimate for the current, still-open funding window."""
         upcoming = next_funding_time(now)
         opened = upcoming - timedelta(hours=FUNDING_HOURS)
-        last = self._valuations(inst.symbol, "estimated_funding_rate", count=1, end=opened)
-        if not last:
+        last = self._valuations(inst.symbol, "estimated_funding_rate", count=1, end=now + timedelta(milliseconds=1))
+        if not last or not opened <= last[-1][0] <= now:
             return None
         return FundingPoint(inst, upcoming, last[-1][1], float(FUNDING_HOURS), False)
 
     def funding_estimates(self, instruments: list[Instrument]) -> list[FundingPoint]:
-        """Rate for the next funding time (already fixed; final once it settles)."""
+        """Provisional rate for the next funding time; it can change until settlement."""
         now = replay.now()
         return [p for p in (self._next_rate(i, now) for i in instruments) if p]
 
@@ -230,7 +258,7 @@ class OgAdapter(Adapter):
                     bid=to_float(tick.get("b")),
                     ask=to_float(tick.get("k")),
                     funding_rate=nxt.rate if nxt else None,
-                    funding_rate_is_estimate=False if nxt else None,
+                    funding_rate_is_estimate=True if nxt else None,
                     # funding_rate settles at next_funding_time; funding_time is the last settlement.
                     funding_time=next_funding_time(now) - timedelta(hours=FUNDING_HOURS),
                     next_funding_time=nxt.funding_time if nxt else next_funding_time(now),

@@ -177,3 +177,83 @@ def test_kalshi_settle_deadband_then_cap() -> None:
     assert derived.settle_kalshi_rate(0.05, 0.0001, 0.02) == 0.02
     assert derived.settle_kalshi_rate(-0.05, 0.0001, 0.02) == -0.02
     assert derived.settle_kalshi_rate(None, 0.0001, 0.02) is None
+
+
+def test_kalshi_nowcast_uniform_leaves_paused_seconds_out() -> None:
+    # Gold's rule: plain mean, paused seconds dropped from both sides. Second 3 is paused (and reads 0).
+    p = {1: 0.0001, 2: 0.0002, 3: 0.0, 4: 0.0004}
+    nc = derived.kalshi_funding_nowcast(
+        p, 4, 4, handling="dampen", assumed=None, deadband=None, cap=None, weights="uniform", paused=frozenset({3})
+    )
+    assert nc.accrued_rate == pytest.approx(0.0007 / 3, abs=1e-15)
+    assert nc.weight_accrued == 1.0
+    # Unpaused, the zero counts (dampen): 7 bps over 4 seconds.
+    flat = derived.kalshi_funding_nowcast(
+        p, 4, 4, handling="dampen", assumed=None, deadband=None, cap=None, weights="uniform"
+    )
+    assert flat.accrued_rate == pytest.approx(0.0007 / 4, abs=1e-15)
+
+
+def test_kalshi_nowcast_uniform_projection_skips_paused_seconds_ahead() -> None:
+    # 2 of 6 seconds seen at 1 bp; seconds 4 and 5 are paused; seconds 3 and 6 assumed at 4 bps.
+    p = {1: 0.0001, 2: 0.0001}
+    nc = derived.kalshi_funding_nowcast(
+        p,
+        2,
+        6,
+        handling="dampen",
+        assumed=0.0004,
+        deadband=0.00002,
+        cap=0.02,
+        weights="uniform",
+        paused=frozenset({4, 5}),
+    )
+    assert nc.weight_accrued == pytest.approx(0.5)
+    assert nc.projected_raw == pytest.approx((0.0002 + 0.0008) / 4, abs=1e-15)
+
+
+def test_kalshi_gold_pause_schedule() -> None:
+    from datetime import UTC, datetime
+
+    from perps_worker.venues.kalshi import _GOLD_PAUSES, paused_offsets
+
+    # Fri 2026-11-13 10:00 ET -> Sat 10:00 ET: Friday's 17:00-17:02 break and Saturday 03:00-05:00.
+    start = datetime(2026, 11, 13, 15, tzinfo=UTC)
+    off = paused_offsets(_GOLD_PAUSES, start, 86_400)
+    assert len(off) == 120 + 7200
+    assert min(off) == 7 * 3600 + 1  # 17:00:00 ET is second 25,201
+    assert max(off) == 19 * 3600  # 04:59:59 ET is the last paused second
+    # Sat 10:00 ET -> Sun 10:00 ET: nothing paused.
+    assert paused_offsets(_GOLD_PAUSES, datetime(2026, 11, 14, 15, tzinfo=UTC), 86_400) == frozenset()
+
+
+def test_kalshi_natgas_pause_schedule() -> None:
+    from datetime import UTC, datetime
+
+    from perps_worker.venues.kalshi import _NATGAS_PAUSES, paused_offsets
+
+    # Mon 2026-11-23 14:30 ET -> Tue 14:30 ET: only Monday's 17:00-18:00 halt.
+    off = paused_offsets(_NATGAS_PAUSES, datetime(2026, 11, 23, 19, 30, tzinfo=UTC), 86_400)
+    assert len(off) == 3600
+    assert min(off) == int(2.5 * 3600) + 1
+    # Fri 11-20 14:30 ET -> Sat 14:30 ET (the Saturday settlement): open only Fri 14:30-17:00.
+    assert len(paused_offsets(_NATGAS_PAUSES, datetime(2026, 11, 20, 19, 30, tzinfo=UTC), 86_400)) == 86_400 - 9_000
+    # Sat -> Sun 14:30 ET: fully closed (Sunday settlements pay 0).
+    assert len(paused_offsets(_NATGAS_PAUSES, datetime(2026, 11, 21, 19, 30, tzinfo=UTC), 86_400)) == 86_400
+    # Sun 14:30 ET -> Mon 14:30 ET: closed until Sunday's 18:00 open.
+    assert len(paused_offsets(_NATGAS_PAUSES, datetime(2026, 11, 22, 19, 30, tzinfo=UTC), 86_400)) == int(3.5 * 3600)
+
+
+def test_fully_paused_window_settles_at_zero() -> None:
+    nc = derived.kalshi_funding_nowcast(
+        dict.fromkeys(range(1, 11), 0.0),
+        10,
+        10,
+        handling="dampen",
+        assumed=None,
+        deadband=0.0001,
+        cap=None,
+        weights="uniform",
+        paused=frozenset(range(1, 11)),
+    )
+    assert nc.projected_raw == 0.0 and nc.projected_rate == 0.0

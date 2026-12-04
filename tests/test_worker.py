@@ -58,7 +58,7 @@ def test_static_capabilities_cover_every_venue(client: Client) -> None:
     rows = {(r["venue"], r["capability"]): r for r in t.to_pylist()}
     assert rows[("coinbase", "funding_history")]["support"] == "partial"
     assert rows[("coinbase", "funding_history")]["auth_required"] is True
-    assert rows[("bitnomial", "order_book")]["support"] == "unsupported"
+    assert rows[("bitnomial", "order_book")]["support"] == "supported"
     assert rows[("kalshi", "maintenance_margin")]["support"] == "unsupported"
     assert rows[("hyperliquid", "maintenance_margin")]["support"] == "supported"
     assert rows[("og", "order_book")]["support"] == "supported"

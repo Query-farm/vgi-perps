@@ -1,4 +1,4 @@
-"""Kalshi funding nowcast: the linear time-weighted premium, accrued and projected."""
+"""Kalshi funding nowcast: the time-weighted premium (linear, or uniform with pauses), accrued and projected."""
 
 from __future__ import annotations
 
@@ -9,14 +9,14 @@ from typing import Annotated, Any, ClassVar
 import pyarrow as pa
 from vgi.arguments import Arg
 from vgi.metadata import FunctionExample
-from vgi.table_function import ProcessParams, bind_fixed_schema, init_single_worker
+from vgi.table_function import ProcessParams
 
 from .. import derived, replay
 from ..meta import object_tags
 from ..normalize import annualize, parse_iso, to_float
 from ..venues import Adapter, VenueError, get
 from ..venues.kalshi import KalshiAdapter
-from .common import F64, STR, TS, ArgumentError, VenueScan, build_schema, result_columns
+from .common import F64, STR, TS, ArgumentError, RowScan, build_schema, result_columns
 from .composed import NOWCAST_VS_WEEK
 
 NOWCAST_SCHEMA = build_schema(
@@ -30,15 +30,15 @@ NOWCAST_SCHEMA = build_schema(
         (
             "weight_accrued",
             F64,
-            "Share of the window's total weight already elapsed (second i weighs i, so the last hour of an "
-            "8-hour window carries about 23%).",
+            "Share of the window's total weight already elapsed (linear: second i weighs i, so the last hour of an "
+            "8-hour window carries about 23%; uniform: share of the non-paused seconds).",
             False,
         ),
         (
             "accrued_rate",
             F64,
-            "Linear-weighted mean premium over the elapsed seconds, per interval, before the deadband. Equals "
-            "Kalshi's own estimate before rounding.",
+            "Weighted mean premium over the elapsed seconds (paused seconds left out), per interval, before the "
+            "deadband.",
             True,
         ),
         (
@@ -60,7 +60,12 @@ NOWCAST_SCHEMA = build_schema(
         ("funding_deadband", F64, "Zero threshold per interval.", True),
         ("funding_cap", F64, "Absolute cap per interval.", True),
         ("invalid_premium_handling", STR, "'dampen' (no-premium seconds count as 0) or 'exclude'.", True),
-        ("method", STR, "Formula version: linear time weights over per-second premiums.", False),
+        (
+            "method",
+            STR,
+            "Formula version: kalshi_linear_twap_v1 (crypto) or kalshi_uniform_twap_paused_v1 (gold).",
+            False,
+        ),
     ]
 )
 
@@ -105,20 +110,20 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-@init_single_worker
-@bind_fixed_schema
-class KalshiFundingNowcast(VenueScan[NowcastArgs]):
+class KalshiFundingNowcast(RowScan[NowcastArgs]):
     """Accrued and projected Kalshi funding for one window."""
 
     FIXED_SCHEMA: ClassVar[pa.Schema] = NOWCAST_SCHEMA
+    INPUTS: ClassVar[tuple[str, ...]] = ("symbol",)
 
     class Meta:
         """Function metadata."""
 
         name = "kalshi_funding_nowcast"
         description = (
-            "Kalshi funding for one window, computed from the per-second premium with Kalshi's linear time "
-            "weights: accrued so far, projected to settlement, or reconstructed for a past window"
+            "Kalshi funding for one window, computed from the per-second premium with Kalshi's time weights "
+            "(linear for crypto, uniform with scheduled pauses for gold): accrued so far, projected to "
+            "settlement, or reconstructed for a past window"
         )
         tags = {
             **object_tags(
@@ -127,20 +132,25 @@ class KalshiFundingNowcast(VenueScan[NowcastArgs]):
                 keywords="funding forecast, funding estimate, premium index, twap, deadband, carry timing",
                 doc_llm=(
                     "Forecast or reconstruct a Kalshi perp funding settlement: `kalshi_funding_nowcast("
-                    "'KXBTCPERP')` for the current window, `funding_time := TIMESTAMPTZ '...'` for a past one. "
-                    "Kalshi funding is the linear time-weighted mean of the per-second premium (second i of "
-                    "the window weighs i), set to 0 when its absolute value is below `funding_deadband` and "
-                    "clamped to `funding_cap`. `accrued_rate` is the weighted mean so far and equals Kalshi's "
-                    "own estimate; `weight_accrued` says how much of the final weight it represents (about "
-                    "1.6% after the first hour of an 8-hour window). `projected_rate` fills the rest of the "
+                    "'KXBTCPERP')` for the current window (the symbol may be a column of another table, LATERAL), "
+                    "`funding_time := TIMESTAMPTZ '...'` for a past one. "
+                    "Kalshi funding is a time-weighted mean of the per-second premium: linear for crypto "
+                    "(second i of the window weighs i), uniform for gold (KXGOLDPERP, every second weighs 1, "
+                    "scheduled pauses such as the 17:00-17:02 ET break left out); `method` says which. It is "
+                    "set to 0 when its absolute value is below `funding_deadband` and clamped to `funding_cap`. "
+                    "`accrued_rate` is the weighted mean so far; `weight_accrued` says how much of the final "
+                    "weight it represents (about 1.6% after the first hour of an 8-hour linear window). "
+                    "Other daily markets (equities, silver, energy) use the linear rule but are unverified. "
+                    "`projected_rate` fills the rest of the "
                     "window with `assume_premium` (default: the mean of the last `recent_minutes`). For a "
                     "past window `settled_rate` shows the published settlement next to the reconstruction. "
                     "Rates are per interval; positive = longs pay."
                 ),
                 doc_md=(
                     "## kalshi_funding_nowcast(symbol, funding_time := NULL, assume_premium := NULL, "
-                    "recent_minutes := 15)\n\nKalshi funding is `sum(i * p_i) / sum(i)` over the seconds `i` "
-                    "of the window, zeroed inside the deadband and capped. This returns the accrued value, a "
+                    "recent_minutes := 15)\n\nKalshi funding is `sum(w_i * p_i) / sum(w_i)` over the seconds `i` "
+                    "of the window, with `w_i = i` for crypto and `w_i = 1` (scheduled pauses left out) for gold, "
+                    "zeroed inside the deadband and capped. This returns the accrued value, a "
                     "projection to settlement, and for a past window the settled rate."
                 ),
             ),
@@ -162,12 +172,19 @@ class KalshiFundingNowcast(VenueScan[NowcastArgs]):
                 description="Settlement if the BTC premium holds at 2 bps for the rest of the window",
             ),
             NOWCAST_VS_WEEK,
+            FunctionExample(
+                sql=(
+                    "SELECT n.symbol, n.projected_rate_annualized FROM (VALUES ('KXBTCPERP'), ('KXETHPERP')) "
+                    "l(symbol), LATERAL perps.main.kalshi_funding_nowcast(l.symbol) n"
+                ),
+                description="Next funding for several Kalshi perps in one query (column argument)",
+            ),
         ]
 
     @classmethod
-    def venue_list(cls, params: ProcessParams[NowcastArgs]) -> tuple[list[Adapter], bool]:
+    def venue_list(cls, params: Any) -> list[Adapter]:
         """Kalshi only."""
-        return [get("kalshi")], False
+        return [get("kalshi")]
 
     @classmethod
     def produce(
@@ -205,9 +222,10 @@ class KalshiFundingNowcast(VenueScan[NowcastArgs]):
             )
         handling = inst.extra.get("funding_invalid_premium_handling") or "dampen"
         deadband = to_float(inst.extra.get("funding_deadband"))
+        weights, paused, method = adapter.funding_rule(inst, start, interval)
         assumed = args.assume_premium
         if assumed is None and elapsed < interval and premiums:
-            recent = [p for i, p in premiums.items() if i > elapsed - args.recent_minutes * 60]
+            recent = [p for i, p in premiums.items() if i > elapsed - args.recent_minutes * 60 and i not in paused]
             if handling == "exclude":
                 recent = [p for p in recent if p != 0.0]
             assumed = sum(recent) / len(recent) if recent else None
@@ -219,6 +237,8 @@ class KalshiFundingNowcast(VenueScan[NowcastArgs]):
             assumed=assumed if elapsed < interval else None,
             deadband=deadband,
             cap=inst.funding_cap,
+            weights=weights,
+            paused=paused,
         )
         settled = adapter.settled_rate(inst, funding_time) if elapsed >= interval else None
         return [
@@ -240,6 +260,6 @@ class KalshiFundingNowcast(VenueScan[NowcastArgs]):
                 "funding_deadband": deadband,
                 "funding_cap": inst.funding_cap,
                 "invalid_premium_handling": handling,
-                "method": derived.KALSHI_FUNDING_METHOD,
+                "method": method,
             }
         ], None

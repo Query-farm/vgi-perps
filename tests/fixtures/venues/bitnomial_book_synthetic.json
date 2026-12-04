@@ -1,0 +1,22 @@
+{
+ "key": "WS wss://bitnomial.com/exchange/ws book+status PBTCUCZ50",
+ "status": 200,
+ "body": {
+  "book": {
+   "type": "book",
+   "symbol": "PBTCUCZ50",
+   "ack_id": "12345",
+   "timestamp": "2026-11-13T01:19:59.123456789Z",
+   "bids": [[14440, 5], [14450, 2]],
+   "asks": [[14460, 4], [14451, 3]]
+  },
+  "status": {
+   "type": "status",
+   "symbol": "PBTCUCZ50",
+   "ack_id": "12345",
+   "timestamp": "2026-11-13T01:19:59Z",
+   "state": "Open"
+  },
+  "received_at": "2026-11-13T01:20:00Z"
+ }
+}

@@ -165,6 +165,11 @@ AGENT_TEST_TASKS = [
         "prompt": "What is the current mark price of the ETH perpetual on Coinbase Derivatives, in USD per ETH?",
     },
     {
+        "name": "basket_funding_history",
+        "prompt": "In one query, count the funding settlements over the last three days on Kalshi's ETH perp "
+        "(KXETHPERP) and on Bitnomial's small ETH perp (PETHULZ50).",
+    },
+    {
         "name": "kalshi_book_levels",
         "prompt": "Show the five best bid levels of Kalshi's BTC perpetual order book with their USD size.",
     },

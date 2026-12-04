@@ -22,6 +22,8 @@ from .common import (
     ArgumentError,
     EndArg,
     RequiredVenueArg,
+    RowScan,
+    RowVenueArg,
     ScanState,
     StartArg,
     SymbolArg,
@@ -317,7 +319,7 @@ DEPTH_SCHEMA = build_schema(
 class DepthArgs:
     """Arguments for ``depth_metrics(venue, symbol, notional_usd, depth)``."""
 
-    venue: RequiredVenueArg
+    venue: RowVenueArg
     symbol: SymbolArg
     notional_usd: Annotated[
         float,
@@ -333,9 +335,7 @@ class DepthArgs:
     ]
 
 
-@init_single_worker
-@bind_fixed_schema
-class DepthMetrics(VenueScan[DepthArgs]):
+class DepthMetrics(RowScan[DepthArgs]):
     """Spread, fill cost and imbalance for one book."""
 
     FIXED_SCHEMA: ClassVar[pa.Schema] = DEPTH_SCHEMA
@@ -355,7 +355,9 @@ class DepthMetrics(VenueScan[DepthArgs]):
                 keywords="slippage, market impact, fill cost, spread, liquidity, depth, imbalance",
                 doc_llm=(
                     "One row summarizing a contract's book: `depth_metrics('kalshi', 'KXBTCPERP', notional_usd "
-                    ":= 250000)`. Venue and symbol are positional. `spread_bps`; `buy_cost_bps` / "
+                    ":= 250000)`. Venue and symbol are positional and may be columns of another table (LATERAL; "
+                    "see the examples). `spread_bps`; "
+                    "`buy_cost_bps` / "
                     "`sell_cost_bps` = distance of the fill VWAP from mid when walking the asks / bids for "
                     "`notional_usd` (default 100,000); `buy_filled_usd` / `sell_filled_usd` and `fully_filled` "
                     "say whether the fetched `depth` (default 200 levels) was enough; `bid_depth_usd`, "
@@ -382,6 +384,14 @@ class DepthMetrics(VenueScan[DepthArgs]):
                     "'BIP-20DEC30-CDE', notional_usd := 1000000)"
                 ),
                 description="Can Coinbase's BTC perp absorb a $1m market buy",
+            ),
+            FunctionExample(
+                sql=(
+                    "SELECT d.venue, d.spread_bps, d.buy_cost_bps FROM (VALUES ('kalshi', 'KXETHPERP'), "
+                    "('bitnomial', 'PETHULZ50')) l(venue, symbol), LATERAL perps.main.depth_metrics(l.venue, "
+                    "l.symbol, notional_usd := 5000) d"
+                ),
+                description="Cost of a $5k ETH clip on Kalshi and Bitnomial, one query",
             ),
         ]
 

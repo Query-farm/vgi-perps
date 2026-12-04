@@ -212,8 +212,9 @@ def liquidation_bands(
 
 # ------------------------------------------------------------ Kalshi funding
 
-#: Version tag written into every kalshi_funding_nowcast row.
+#: Version tags written into kalshi_funding_nowcast rows, one per averaging rule.
 KALSHI_FUNDING_METHOD = "kalshi_linear_twap_v1"
+KALSHI_FUNDING_METHOD_UNIFORM = "kalshi_uniform_twap_paused_v1"
 
 
 def weight_sum(first: int, last: int) -> float:
@@ -223,13 +224,20 @@ def weight_sum(first: int, last: int) -> float:
     return (first + last) * (last - first + 1) / 2.0
 
 
+def _span_weight(first: int, last: int, weights: str) -> float:
+    """Total weight of seconds ``first..last``: ``i`` each under 'linear', 1 each under 'uniform'."""
+    if weights == "uniform":
+        return float(max(0, last - first + 1))
+    return weight_sum(first, last)
+
+
 @dataclass(frozen=True, slots=True)
 class FundingNowcast:
     """Kalshi funding for one window: accrued so far, and projected to the settlement."""
 
-    #: Linear-weighted mean premium over the elapsed seconds (what Kalshi's estimate reports, before the deadband).
+    #: Weighted mean premium over the elapsed seconds (what Kalshi's estimate reports, before the deadband).
     accrued_rate: float | None
-    #: Share of the whole window's weight already elapsed: ``elapsed(elapsed+1) / (T(T+1))``.
+    #: Share of the whole window's weight already elapsed (paused seconds carry none).
     weight_accrued: float
     #: Projected window average before the deadband and cap.
     projected_raw: float | None
@@ -257,14 +265,20 @@ def kalshi_funding_nowcast(
     assumed: float | None,
     deadband: float | None,
     cap: float | None,
+    weights: str = "linear",
+    paused: frozenset[int] = frozenset(),
 ) -> FundingNowcast:
     """Kalshi's funding formula, reverse-engineered and matched exactly against settlements.
 
-    Second ``i`` of the window (1 = the first second after the previous funding
-    time, ``interval`` = the last) has weight ``i``; funding is the weighted mean
-    of the per-second premium index. Under ``dampen`` a second with no premium
-    (reported as 0, or missing) counts as 0; under ``exclude`` it is left out.
-    The remaining ``elapsed+1..interval`` seconds are filled with ``assumed``.
+    Second ``i`` of the window (1 = the second starting at the previous funding
+    time, ``interval`` = the last) has weight ``i`` under ``weights='linear'``
+    (crypto, verified on BTC and ETH) or 1 under ``'uniform'`` (gold, verified on
+    KXGOLDPERP). Seconds in ``paused`` (scheduled pauses, e.g. gold's daily
+    17:00-17:02 ET break) are left out of the numerator and the denominator.
+    Funding is the weighted mean of the per-second premium index. Under
+    ``dampen`` a second with no premium (reported as 0, or missing) counts as 0;
+    under ``exclude`` it is left out. The remaining ``elapsed+1..interval``
+    seconds are filled with ``assumed``.
 
     Args:
         premiums: Premium index (fraction) by 1-based second offset in the window.
@@ -274,26 +288,42 @@ def kalshi_funding_nowcast(
         assumed: Premium assumed for the unobserved rest of the window; ``None`` = no projection.
         deadband: Zero threshold per interval (``funding_deadband``).
         cap: Absolute cap per interval (``funding_cap``).
+        weights: 'linear' (second i weighs i) or 'uniform' (every second weighs 1).
+        paused: 1-based second offsets that Kalshi leaves out of the average.
 
     Returns:
         The accrued and projected rates.
 
     """
     elapsed = max(0, min(elapsed, interval))
-    included = [(i, p) for i, p in premiums.items() if 1 <= i <= elapsed and not (handling == "exclude" and p == 0.0)]
-    numerator = sum(i * p for i, p in included)
-    observed_weight = weight_sum(1, elapsed) if handling != "exclude" else float(sum(i for i, _ in included))
+
+    def w(i: int) -> float:
+        return 1.0 if weights == "uniform" else float(i)
+
+    included = [
+        (i, p)
+        for i, p in premiums.items()
+        if 1 <= i <= elapsed and i not in paused and not (handling == "exclude" and p == 0.0)
+    ]
+    numerator = sum(w(i) * p for i, p in included)
+    paused_seen = sum(w(i) for i in paused if 1 <= i <= elapsed)
+    paused_ahead = sum(w(i) for i in paused if elapsed < i <= interval)
+    if handling != "exclude":
+        observed_weight = _span_weight(1, elapsed, weights) - paused_seen
+    else:
+        observed_weight = float(sum(w(i) for i, _ in included))
     accrued = numerator / observed_weight if observed_weight else None
-    remaining = weight_sum(elapsed + 1, interval)
+    remaining = _span_weight(elapsed + 1, interval, weights) - paused_ahead
     if remaining == 0.0:
-        raw = accrued
+        raw = accrued if observed_weight else 0.0  # a fully paused window (natgas Sunday) settles at 0
     elif assumed is None:
         raw = None
     else:
         raw = (numerator + assumed * remaining) / (observed_weight + remaining)
+    total = _span_weight(1, interval, weights) - paused_seen - paused_ahead
     return FundingNowcast(
         accrued_rate=accrued,
-        weight_accrued=weight_sum(1, elapsed) / weight_sum(1, interval) if interval else 0.0,
+        weight_accrued=(_span_weight(1, elapsed, weights) - paused_seen) / total if total else 0.0,
         projected_raw=raw,
         projected_rate=settle_kalshi_rate(raw, deadband, cap),
     )

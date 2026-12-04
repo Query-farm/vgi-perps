@@ -60,7 +60,6 @@ binance	trades	partial	false
 bitnomial	candles	partial	false
 bitnomial	maintenance_margin	unsupported	false
 bitnomial	marks	partial	false
-bitnomial	order_book	unsupported	false
 bitnomial	premium_index	unsupported	false
 bitnomial	trades	unsupported	false
 bybit	maintenance_margin	unsupported	false
@@ -193,7 +192,7 @@ bitnomial	PBTCURZ50	71630.0	last_funding_mark	71630.0	0.0	0.0001	0.1095	315761.0
 coinbase	BIP-20DEC30-CDE	70817.5	mid	70742.374782	10.61955	5e-06	0.0438	201879.0	false
 hyperliquid	BTC	70938.0	venue_mark	70962.0	-3.382092	1.25e-05	0.1095	39552.01788	true
 kalshi	KXBTCPERP	70793.0	venue_mark	70825.0	-4.518179	0.0001233609	0.13508019	2628608.0	true
-og	BTC-USD-PERP	70882.1	venue_mark	70876.55	0.783052	0.0001	0.1095	4.0244	false
+og	BTC-USD-PERP	70882.1	venue_mark	70876.55	0.783052	0.0001	0.1095	4.0244	true
 
 query TI
 SELECT venue, count(*) FROM perps.main.marks() GROUP BY venue ORDER BY venue;
@@ -397,10 +396,11 @@ SELECT * FROM perps.main.funding(venue := 'hyperliquid');
 ----
 <REGEX>:.*pass underlying.*
 
-statement error
-SELECT * FROM perps.main.order_book('bitnomial', 'PBTCUCZ50');
+query TRRR
+SELECT side, price, size_contracts, size_base FROM perps.main.order_book('bitnomial', 'PBTCUCZ50', depth := 1) ORDER BY side;
 ----
-<REGEX>:.*bitnomial does not support order_book.*WebSocket.*
+ask	72255.000	3.000	0.030
+bid	72250.000	2.000	0.020
 
 statement error
 SELECT * FROM perps.main.trades('hyperliquid', 'BTC');
@@ -604,8 +604,8 @@ SELECT * FROM perps.main.kalshi_funding_nowcast('KXBTCPERP', funding_time := TIM
 
 
 # ------------------------------------------------------------------- og
-# OG.com's funding history is stamped hourly; only the 00:00/08:00/16:00 UTC
-# points are settlements, each an 8-hour rate.
+# OG history samples at T+1h...T+8h repeat the rate settled at T; deduplicate and
+# map them back to the actual 00:00/08:00/16:00 UTC settlement.
 query TTT
 SELECT strftime(funding_time, '%Y-%m-%dT%H:%M:%SZ'), rate_per_interval, interval_hours FROM perps.main.funding(venue := 'og', underlying := 'BTC', start_date := TIMESTAMPTZ '2026-11-12 00:00:00+00', end_date := TIMESTAMPTZ '2026-11-12 23:59:59+00') ORDER BY funding_time;
 ----
@@ -613,7 +613,7 @@ SELECT strftime(funding_time, '%Y-%m-%dT%H:%M:%SZ'), rate_per_interval, interval
 2026-11-12T08:00:00Z	0.0001	8.0
 2026-11-12T16:00:00Z	0.0001	8.0
 
-# The next rate is fixed one window ahead (the last estimate before the window opened); not final until it settles.
+# Current-window estimates remain provisional. Synthetic pinned-current estimates distinguish them from stale prior-window values.
 query TTTT
 SELECT symbol, strftime(funding_time, '%Y-%m-%dT%H:%M:%SZ'), rate_per_interval, is_final FROM perps.main.funding(venue := 'og', start_date := TIMESTAMPTZ '2026-11-13 00:00:00+00', end_date := TIMESTAMPTZ '2026-11-13 01:20:00+00', include_estimates := true) ORDER BY ALL;
 ----
@@ -622,17 +622,18 @@ BTC-USD-PERP	2026-11-13T08:00:00Z	0.0001	false
 ETH-USD-PERP	2026-11-13T00:00:00Z	0.0001	true
 ETH-USD-PERP	2026-11-13T08:00:00Z	0.0001	false
 SEI-USD-PERP	2026-11-13T00:00:00Z	0.0001	true
-SEI-USD-PERP	2026-11-13T08:00:00Z	0.0001	false
+SEI-USD-PERP	2026-11-13T08:00:00Z	7e-05	false
 
-# SEI went negative (shorts pay longs) in early November; the sign is native.
+# Recorded SEI hourly samples mapped to actual settlement times; a labeled synthetic
+# Nov2 09:00 continuation checks that the explicit 08:00 endpoint is included.
 query TTT
 SELECT strftime(funding_time, '%Y-%m-%dT%H:%M:%SZ'), rate_per_interval, round(rate_annualized, 8) FROM perps.main.funding(venue := 'og', underlying := 'SEI', start_date := TIMESTAMPTZ '2026-11-01 00:00:00+00', end_date := TIMESTAMPTZ '2026-11-02 08:00:00+00') ORDER BY funding_time;
 ----
-2026-11-01T00:00:00Z	0.0001	0.1095
-2026-11-01T08:00:00Z	-5.4796e-05	-0.06000162
-2026-11-01T16:00:00Z	-0.000205987	-0.22555577
-2026-11-02T00:00:00Z	-0.000129695	-0.14201603
-2026-11-02T08:00:00Z	-9.9701e-05	-0.1091726
+2026-11-01T00:00:00Z	-5.4796e-05	-0.06000162
+2026-11-01T08:00:00Z	-0.000205987	-0.22555577
+2026-11-01T16:00:00Z	-0.000129695	-0.14201603
+2026-11-02T00:00:00Z	-9.9701e-05	-0.1091726
+2026-11-02T08:00:00Z	2.5e-05	0.027375
 
 query TITT
 SELECT side, level, price, size_contracts FROM perps.main.order_book('og', 'BTC-USD-PERP', depth := 3) ORDER BY side, level;
@@ -717,3 +718,64 @@ SELECT symbol, mark_price IS NOT NULL, bid IS NOT NULL, funding_rate IS NOT NULL
 ----
 STX	true	true	true	venue_mark
 para:STX	true	true	true	venue_mark
+
+# ------------------------------------------- column / LATERAL arguments (RowScan)
+# order_book, depth_metrics, kalshi_funding_nowcast and funding_history take their positional args as per-row
+# input columns, so one query can cover a basket. Each column form must return exactly what the literal calls do.
+
+statement ok
+CREATE TEMP TABLE rs_legs AS SELECT * FROM (VALUES ('kalshi', 'KXBTCPERP'), ('coinbase', 'BIP-20DEC30-CDE')) t(venue, symbol);
+
+# fan-out (one input row -> 2 x depth rows), both venues, same rows as the literal calls
+query I
+SELECT count(*) FROM (
+  (SELECT o.venue, o.symbol, o.side, o.level, o.price, o.size_contracts FROM rs_legs l, LATERAL perps.main.order_book(l.venue, l.symbol, depth := 5) o
+   EXCEPT
+   (SELECT venue, symbol, side, level, price, size_contracts FROM perps.main.order_book('kalshi', 'KXBTCPERP', depth := 5)
+    UNION ALL SELECT venue, symbol, side, level, price, size_contracts FROM perps.main.order_book('coinbase', 'BIP-20DEC30-CDE', depth := 5)))
+  UNION ALL
+  (SELECT venue, symbol, side, level, price, size_contracts FROM perps.main.order_book('kalshi', 'KXBTCPERP', depth := 5)
+   EXCEPT SELECT o.venue, o.symbol, o.side, o.level, o.price, o.size_contracts FROM rs_legs l, LATERAL perps.main.order_book(l.venue, l.symbol, depth := 5) o));
+----
+0
+
+query TI
+SELECT l.symbol, count(*) FROM rs_legs l, LATERAL perps.main.order_book(l.venue, l.symbol, depth := 5) o GROUP BY ALL ORDER BY ALL;
+----
+BIP-20DEC30-CDE	10
+KXBTCPERP	10
+
+# 1 -> 1, plain column form (no LATERAL keyword)
+query TT
+SELECT d.symbol, d.best_bid = (SELECT best_bid FROM perps.main.depth_metrics('kalshi', 'KXBTCPERP')) FROM rs_legs l, perps.main.depth_metrics(l.venue, l.symbol) d WHERE l.venue = 'kalshi';
+----
+KXBTCPERP	true
+
+# funding_history = funding() narrowed to the contract
+query I
+SELECT count(*) FROM (
+  SELECT funding_time, rate_per_interval, mark_price FROM perps.main.funding_history('kalshi', 'KXBTCPERP', start_date := TIMESTAMPTZ '2026-11-10 00:00:00+00', end_date := TIMESTAMPTZ '2026-11-12 23:59:59+00')
+  EXCEPT
+  SELECT funding_time, rate_per_interval, mark_price FROM perps.main.funding(venue := 'kalshi', underlying := 'BTC', start_date := TIMESTAMPTZ '2026-11-10 00:00:00+00', end_date := TIMESTAMPTZ '2026-11-12 23:59:59+00') WHERE symbol = 'KXBTCPERP');
+----
+0
+
+query TIT
+SELECT f.symbol, count(*), bool_and(f.is_final)
+FROM (VALUES ('kalshi', 'KXBTCPERP'), ('bitnomial', 'PBTCUCZ50'), (NULL, 'PBTCUCZ50')) l(venue, symbol),
+     LATERAL perps.main.funding_history(l.venue, l.symbol, start_date := TIMESTAMPTZ '2026-11-10 00:00:00+00', end_date := TIMESTAMPTZ '2026-11-12 23:59:59+00') f
+GROUP BY ALL ORDER BY ALL;
+----
+KXBTCPERP	9	true
+PBTCUCZ50	9	true
+
+# no input rows -> no output, no venue call
+query I
+SELECT count(*) FROM (SELECT * FROM rs_legs WHERE false) l, LATERAL perps.main.order_book(l.venue, l.symbol) o;
+----
+0
+
+statement error
+SELECT * FROM (VALUES ('nowhere', 'X')) l(venue, symbol), LATERAL perps.main.order_book(l.venue, l.symbol) o;
+----
+unknown venue

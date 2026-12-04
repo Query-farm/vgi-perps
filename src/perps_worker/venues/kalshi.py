@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from .. import http
+from .. import derived, http
 from ..model import BookLevel, Candle, FundingPoint, Instrument, Mark, Trade
 from ..normalize import from_epoch_ms, from_epoch_s, parse_iso, to_float
 from .base import Adapter, Capability, VenueError
@@ -62,8 +63,56 @@ _PER_TICKER_LIMIT = 6
 ESTIMATE_LIMIT = 8
 _TRADE_PAGE = 1000
 _MAX_BOOK_DEPTH = 100
+_PREMIUM_FETCH_THREADS = 6  # hourly premium-index calls in flight at once (24 for a daily window)
 _MAX_CANDLES_PER_CALL = 5000
 _PERIOD_MINUTES = {"1m": 1, "1h": 60, "1d": 1440}
+
+
+_ET = ZoneInfo("America/New_York")
+
+#: Scheduled pauses left out of the funding average, as (ISO weekdays, start, end) in
+#: New York time, end exclusive. *Verified* 2026-11-16: KXGOLDPERP settlements from
+#: 2026-11-06 to 2026-11-16 reproduce to 1e-13 bp as the plain (unweighted) mean of
+#: the per-second premium over [previous funding, funding) without these seconds;
+#: four older windows are within 2e-5 bp. Unscheduled zero stretches still count
+#: as 0 (e.g. Thu 2026-11-12 03:00 ET). Silver and WTI fit neither rule yet.
+_GOLD_PAUSES: tuple[tuple[frozenset[int], time, time], ...] = (
+    (frozenset({1, 2, 3, 4, 5}), time(17, 0), time(17, 2)),  # daily break
+    (frozenset({6}), time(3, 0), time(5, 0)),  # Saturday maintenance
+)
+#: KXHHGASFUTURE: the NYMEX natural gas session (daily halt 17:00-18:00 ET Mon-Thu, closed Fri 17:00 -
+#: Sun 18:00). *Fitted* 2026-11-24 on settlements 2026-11-17 .. 11-24 (window [prev 14:30 ET, 14:30 ET)):
+#: 11-17, 11-19, 11-20, 11-21 (Sat, 2.5 open hours), 11-23 and 11-24 reproduce to <= 0.1 bp as the plain
+#: mean over the open seconds; 11-18 settled 0 against ~2 bp predicted (unexplained). Exchange holidays are
+#: not in the schedule. An end at/before the start means the pause ends that time on the NEXT day.
+_NATGAS_PAUSES: tuple[tuple[frozenset[int], time, time], ...] = (
+    (frozenset({1, 2, 3, 4}), time(17, 0), time(18, 0)),  # daily halt
+    (frozenset({5}), time(17, 0), time(0, 0)),  # Friday close -> midnight
+    (frozenset({6}), time(0, 0), time(0, 0)),  # all Saturday
+    (frozenset({7}), time(0, 0), time(18, 0)),  # Sunday until the 18:00 open
+)
+_UNIFORM_PAUSES = {"KXGOLDPERP": _GOLD_PAUSES, "KXHHGASFUTURE": _NATGAS_PAUSES}
+
+
+def paused_offsets(
+    schedule: tuple[tuple[frozenset[int], time, time], ...], start: datetime, interval: int
+) -> frozenset[int]:
+    """1-based second offsets (``start`` = 1) of ``[start, start + interval)`` that fall in a pause."""
+    out: set[int] = set()
+    end = start + timedelta(seconds=interval)
+    day = start.astimezone(_ET).date() - timedelta(days=1)
+    while datetime.combine(day, time(0), _ET) < end:
+        for weekdays, lo, hi in schedule:
+            if day.isoweekday() not in weekdays:
+                continue
+            hi_day = day + timedelta(days=1) if hi <= lo else day
+            a = max(datetime.combine(day, lo, _ET), start)
+            b = min(datetime.combine(hi_day, hi, _ET), end)
+            if a < b:
+                first = int((a - start).total_seconds()) + 1
+                out.update(range(first, first + int((b - a).total_seconds())))
+        day += timedelta(days=1)
+    return frozenset(out)
 
 
 def base_url() -> str:
@@ -295,22 +344,45 @@ class KalshiAdapter(Adapter):
                 out.append((when, value))
         return out
 
-    def premium_seconds(self, inst: Instrument, start: datetime, end: datetime) -> dict[int, float]:
-        """Per-second premium for ``[start, end)``, keyed by 1-based offset from ``start`` (hourly calls)."""
-        out: dict[int, float] = {}
+    def premium_chunks(self, inst: Instrument, start: datetime, end: datetime) -> list[list[tuple[datetime, float]]]:
+        """Premium index for ``[start, end)`` of any length: one call per hour, concurrently, in time order."""
+        chunks: list[tuple[datetime, datetime]] = []
         cursor = start
         while cursor < end:
-            chunk_end = min(cursor + timedelta(hours=1), end)
-            for ts, value in self.premium_index(inst, cursor, chunk_end):
+            chunks.append((cursor, min(cursor + timedelta(hours=1), end)))
+            cursor = chunks[-1][1]
+        # Kalshi takes whole seconds: drop a sub-second tail that would send end_ts == start_ts (HTTP 400)
+        chunks = [c for c in chunks if int(c[1].timestamp()) > int(c[0].timestamp())]
+        with ThreadPoolExecutor(max_workers=min(_PREMIUM_FETCH_THREADS, max(1, len(chunks)))) as pool:
+            return list(pool.map(lambda c: self.premium_index(inst, c[0], c[1]), chunks))
+
+    def premium_seconds(self, inst: Instrument, start: datetime, end: datetime) -> dict[int, float]:
+        """Per-second premium for ``[start, end)``, by 1-based offset from ``start`` (hourly calls, concurrent)."""
+        results = self.premium_chunks(inst, start, end)
+        out: dict[int, float] = {}
+        span = int((end - start).total_seconds())
+        for points in results:
+            for ts, value in points:
                 offset = int((ts - start).total_seconds()) + 1
-                if 1 <= offset <= int((end - start).total_seconds()):
+                if 1 <= offset <= span:
                     out[offset] = value
-            cursor = chunk_end
         return out
 
     def estimate(self, inst: Instrument) -> dict[str, Any]:
         """Kalshi's provisional estimate for the current window (raw body)."""
         return self._estimate(inst)
+
+    def funding_rule(self, inst: Instrument, start: datetime, interval: int) -> tuple[str, frozenset[int], str]:
+        """Averaging rule for the window starting at ``start``: (weights, paused offsets, method tag).
+
+        Markets in ``_UNIFORM_PAUSES`` settle at the plain mean of the per-second
+        premium with their scheduled pauses left out; everything else uses the
+        linear time weights (verified for crypto; other daily markets are unverified).
+        """
+        schedule = _UNIFORM_PAUSES.get(inst.symbol)
+        if schedule is None:
+            return "linear", frozenset(), derived.KALSHI_FUNDING_METHOD
+        return "uniform", paused_offsets(schedule, start, interval), derived.KALSHI_FUNDING_METHOD_UNIFORM
 
     def settled_rate(self, inst: Instrument, when: datetime) -> float | None:
         """Return the settled funding rate at exactly ``when``, if Kalshi has published it."""
