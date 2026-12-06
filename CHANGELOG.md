@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (2026-12-06)
+
+- Dependency updates:
+  - Bump the actions group with 5 updates (#9)
+  - Bump the python group across 1 directory with 3 updates (#10)
+
 ## 0.3.0 (2026-12-04)
 
 - Kalshi funding nowcast for gold (KXGOLDPERP): the plain (uniform) mean of the per-second premium with
